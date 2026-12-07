@@ -1937,6 +1937,236 @@ pdf_document_document_print_iface_init (EvDocumentPrintInterface *iface)
 	iface->print_page = pdf_document_print_print_page;
 }
 
+/* Poppler rounds the rectangles of a selection outwards to whole pixels of the
+ * scale they are asked at, so ask for hundredths of a point. */
+#define SELECTION_SCALE 100.
+
+/* Height of the mark on a line of text, a highlight or the selection, in font
+ * sizes: of a line on its own, and the most it grows to in order to meet the
+ * mark on the next line. */
+#define HIGHLIGHT_HEIGHT 1.25
+#define HIGHLIGHT_REACH  1.4
+
+/* A horizontal text line of a page, in the top-down coordinates of poppler's
+ * text API. */
+typedef struct {
+	PopplerRectangle selection; /* what poppler selects for the whole line */
+	gdouble          top;       /* the vertical extent of its glyphs */
+	gdouble          bottom;
+	gdouble          font_size; /* of its largest glyphs */
+} TextLine;
+
+static GList *
+get_selection_rectangles (PopplerPage          *page,
+			  PopplerSelectionStyle style,
+			  PopplerRectangle     *selection)
+{
+	GList *region;
+	GList *l;
+
+	/* Not poppler_page_get_selected_region(): that one merges the rectangles
+	 * into a region, which cuts overlapping lines into bands that no longer
+	 * tell where each line is. */
+	region = poppler_page_get_selection_region (page, SELECTION_SCALE, style, selection);
+	for (l = region; l; l = l->next) {
+		PopplerRectangle *rect = l->data;
+
+		rect->x1 /= SELECTION_SCALE;
+		rect->y1 /= SELECTION_SCALE;
+		rect->x2 /= SELECTION_SCALE;
+		rect->y2 /= SELECTION_SCALE;
+	}
+
+	return region;
+}
+
+/* The horizontal text lines of @page.
+ *
+ * Selecting the whole page yields one rectangle per line. The glyph layout
+ * cannot tell the lines apart, as it joins the cells of a table row, but it
+ * does tell how tall a line really is: poppler selects more than the glyphs
+ * across the direction the text runs in, and exactly the glyphs along it. */
+static GArray *
+get_text_lines (PopplerPage *page)
+{
+	const gdouble     tolerance = 2 / SELECTION_SCALE;
+	PopplerRectangle  whole_page = { 0, };
+	PopplerRectangle *glyphs = NULL;
+	guint             n_glyphs = 0;
+	gdouble          *font_sizes;
+	GArray           *lines;
+	GList            *attributes;
+	GList            *region;
+	GList            *l;
+	guint             i;
+
+	lines = g_array_new (FALSE, FALSE, sizeof (TextLine));
+	if (!poppler_page_get_text_layout (page, &glyphs, &n_glyphs))
+		return lines;
+
+	/* The text attributes are indexed like the glyph layout. */
+	font_sizes = g_new0 (gdouble, n_glyphs);
+	attributes = poppler_page_get_text_attributes (page);
+	for (l = attributes; l; l = l->next) {
+		PopplerTextAttributes *attrs = l->data;
+		gint                   j;
+
+		for (j = MAX (attrs->start_index, 0); j <= attrs->end_index && j < (gint)n_glyphs; j++)
+			font_sizes[j] = attrs->font_size;
+	}
+	poppler_page_free_text_attributes (attributes);
+
+	poppler_page_get_size (page, &whole_page.x2, &whole_page.y2);
+	region = get_selection_rectangles (page, POPPLER_SELECTION_GLYPH, &whole_page);
+
+	for (l = region; l; l = l->next) {
+		TextLine line;
+		gdouble  left = G_MAXDOUBLE;
+		gdouble  right = -G_MAXDOUBLE;
+
+		line.selection = *(PopplerRectangle *)l->data;
+		line.top = G_MAXDOUBLE;
+		line.bottom = -G_MAXDOUBLE;
+		line.font_size = 0;
+
+		for (i = 0; i < n_glyphs; i++) {
+			gdouble x1 = MIN (glyphs[i].x1, glyphs[i].x2);
+			gdouble y1 = MIN (glyphs[i].y1, glyphs[i].y2);
+			gdouble x2 = MAX (glyphs[i].x1, glyphs[i].x2);
+			gdouble y2 = MAX (glyphs[i].y1, glyphs[i].y2);
+
+			/* An empty rectangle marks the end of a line. */
+			if (x1 == x2 && y1 == y2)
+				continue;
+
+			if (x1 < line.selection.x1 - tolerance || x2 > line.selection.x2 + tolerance ||
+			    y1 < line.selection.y1 - tolerance || y2 > line.selection.y2 + tolerance)
+				continue;
+
+			left = MIN (left, x1);
+			right = MAX (right, x2);
+			line.top = MIN (line.top, y1);
+			line.bottom = MAX (line.bottom, y2);
+			line.font_size = MAX (line.font_size, font_sizes[i]);
+		}
+
+		if (left - line.selection.x1 <= tolerance && line.selection.x2 - right <= tolerance &&
+		    line.top - line.selection.y1 > tolerance && line.selection.y2 - line.bottom > tolerance)
+			g_array_append_val (lines, line);
+	}
+
+	poppler_page_selection_region_free (region);
+	g_free (font_sizes);
+	g_free (glyphs);
+
+	return lines;
+}
+
+/* Give @rect, which poppler made for selecting part of a text line, the
+ * vertical extent that a highlight of that text should have, and that the
+ * selection is drawn with to show it.
+ *
+ * Poppler selects the box of the line plus an eighth of its height above and
+ * below, and that box is as tall as the font declares its glyphs to be. Some
+ * fonts declare a good deal more than the leading they are set with, and a
+ * highlight that tall covers close to half of the lines next to it.
+ *
+ * So size the highlight by the font size instead: HIGHLIGHT_HEIGHT font sizes
+ * around the middle of the box, or the box where that is taller. And end it
+ * halfway to the line above and to the line below when those are near enough,
+ * so that highlights of consecutive lines join and never cover each other.
+ *
+ * @rect is left alone when it is not part of a line of @lines, as happens for
+ * text that does not run horizontally. */
+static void
+fit_highlight_to_line (GArray           *lines,
+		       PopplerRectangle *rect)
+{
+	const gdouble tolerance = 2 / SELECTION_SCALE;
+	TextLine     *line = NULL;
+	gdouble       line_height;
+	gdouble       font_size;
+	gdouble       room;
+	gdouble       reach;
+	gdouble       above = G_MAXDOUBLE;
+	gdouble       below = G_MAXDOUBLE;
+	guint         i;
+
+	for (i = 0; i < lines->len && !line; i++) {
+		TextLine *l = &g_array_index (lines, TextLine, i);
+
+		if (ABS (rect->y1 - l->selection.y1) <= tolerance &&
+		    ABS (rect->y2 - l->selection.y2) <= tolerance &&
+		    rect->x1 >= l->selection.x1 - tolerance &&
+		    rect->x2 <= l->selection.x2 + tolerance)
+			line = l;
+	}
+	if (!line)
+		return;
+
+	line_height = line->bottom - line->top;
+
+	/* A font size that is out of proportion to the box is not to be trusted.
+	 * Taking the box for it gives what poppler selects. */
+	font_size = line->font_size;
+	if (font_size < line_height / 2 || font_size > line_height * 2)
+		font_size = line_height;
+
+	/* How far the highlight goes beyond the box, on its own and at most. */
+	room = MAX (0, (HIGHLIGHT_HEIGHT * font_size - line_height) / 2);
+	reach = MAX (0, (HIGHLIGHT_REACH * font_size - line_height) / 2);
+
+	/* Distance to the nearest line on either side, negative when the boxes
+	 * overlap. A box that overlaps by half its height or more is not another
+	 * line but something set within this one, such as a superscript. */
+	for (i = 0; i < lines->len; i++) {
+		TextLine *other = &g_array_index (lines, TextLine, i);
+		gdouble   limit;
+		gdouble   gap;
+
+		if (other == line ||
+		    other->selection.x2 <= line->selection.x1 ||
+		    other->selection.x1 >= line->selection.x2)
+			continue;
+
+		limit = MIN (line_height, other->bottom - other->top);
+		if (other->top < line->top) {
+			gap = line->top - other->bottom;
+			if (gap > -limit / 2)
+				above = MIN (above, gap);
+		} else {
+			gap = other->top - line->bottom;
+			if (gap > -limit / 2)
+				below = MIN (below, gap);
+		}
+	}
+
+	rect->y1 = line->top - (above / 2 <= reach ? above / 2 : room);
+	rect->y2 = line->bottom + (below / 2 <= reach ? below / 2 : room);
+}
+
+/* The rectangles that mark the text of a selection, one per line. */
+static GList *
+get_highlight_rectangles (PopplerPage          *page,
+			  PopplerSelectionStyle style,
+			  PopplerRectangle     *selection)
+{
+	GList  *rects;
+	GList  *l;
+	GArray *lines;
+
+	rects = get_selection_rectangles (page, style, selection);
+	if (!rects)
+		return NULL;
+
+	lines = get_text_lines (page);
+	for (l = rects; l; l = l->next)
+		fit_highlight_to_line (lines, l->data);
+	g_array_unref (lines);
+
+	return rects;
+}
+
 static void
 pdf_selection_render_selection (EvSelection      *selection,
 				EvRenderContext  *rc,
@@ -1953,6 +2183,8 @@ pdf_selection_render_selection (EvSelection      *selection,
 	double width_points, height_points;
 	gint width, height;
 	double xscale, yscale;
+	GList *rects;
+	GList *l;
 
 	poppler_page = POPPLER_PAGE (rc->page->backend_page);
 
@@ -1981,6 +2213,24 @@ pdf_selection_render_selection (EvSelection      *selection,
 	memset (cairo_image_surface_get_data (*surface), 0x00,
 		cairo_image_surface_get_height (*surface) *
 		cairo_image_surface_get_stride (*surface));
+
+	/* Poppler paints a box of its own size behind each line. Paint the boxes
+	 * here instead and keep what poppler draws, which is still needed for the
+	 * glyphs, inside them. */
+	rects = get_highlight_rectangles (poppler_page,
+					  (PopplerSelectionStyle)style,
+					  (PopplerRectangle *)points);
+	for (l = rects; l; l = l->next) {
+		PopplerRectangle *rect = l->data;
+
+		cairo_rectangle (cr, rect->x1, rect->y1,
+				 rect->x2 - rect->x1, rect->y2 - rect->y1);
+	}
+	poppler_page_selection_region_free (rects);
+	cairo_clip (cr);
+	cairo_set_source_rgb (cr, base->red / 65535., base->green / 65535., base->blue / 65535.);
+	cairo_paint (cr);
+
 	poppler_page_render_selection (poppler_page,
 				       cr,
 				       (PopplerRectangle *)points,
@@ -2005,52 +2255,39 @@ pdf_selection_get_selected_text (EvSelection     *selection,
 }
 
 static cairo_region_t *
-create_region_from_poppler_region (cairo_region_t *region,
-				   gdouble         xscale,
-				   gdouble         yscale)
-{
-	int n_rects;
-	cairo_region_t *retval;
-
-	retval = cairo_region_create ();
-
-	n_rects = cairo_region_num_rectangles (region);
-	for (int i = 0; i < n_rects; i++) {
-		cairo_rectangle_int_t rect;
-
-		cairo_region_get_rectangle (region, i, &rect);
-		rect.x = (int) (rect.x * xscale + 0.5);
-		rect.y = (int) (rect.y * yscale + 0.5);
-		rect.width = (int) (rect.width * xscale + 0.5);
-		rect.height = (int) (rect.height * yscale + 0.5);
-		cairo_region_union_rectangle (retval, &rect);
-	}
-
-	return retval;
-}
-
-static cairo_region_t *
 pdf_selection_get_selection_region (EvSelection     *selection,
 				    EvRenderContext *rc,
 				    EvSelectionStyle style,
 				    EvRectangle     *points)
 {
 	PopplerPage    *poppler_page;
-	cairo_region_t *retval, *region;
+	cairo_region_t *retval;
+	GList          *rects;
+	GList          *l;
 	double page_width, page_height;
 	double xscale, yscale;
 
 	poppler_page = POPPLER_PAGE (rc->page->backend_page);
-	region = poppler_page_get_selected_region (poppler_page,
-						   1.0,
-						   (PopplerSelectionStyle)style,
-						   (PopplerRectangle *)points);
-
 	poppler_page_get_size (poppler_page,
 			       &page_width, &page_height);
 	ev_render_context_compute_scales (rc, page_width, page_height, &xscale, &yscale);
-	retval = create_region_from_poppler_region (region, xscale, yscale);
-	cairo_region_destroy (region);
+
+	retval = cairo_region_create ();
+	rects = get_highlight_rectangles (poppler_page,
+					  (PopplerSelectionStyle)style,
+					  (PopplerRectangle *)points);
+	for (l = rects; l; l = l->next) {
+		PopplerRectangle     *r = l->data;
+		cairo_rectangle_int_t rect;
+
+		/* Outwards, to cover every pixel the selection is drawn on. */
+		rect.x = (int) floor (r->x1 * xscale);
+		rect.y = (int) floor (r->y1 * yscale);
+		rect.width = (int) ceil (r->x2 * xscale) - rect.x;
+		rect.height = (int) ceil (r->y2 * yscale) - rect.y;
+		cairo_region_union_rectangle (retval, &rect);
+	}
+	poppler_page_selection_region_free (rects);
 
 	return retval;
 }
@@ -3106,212 +3343,6 @@ pdf_document_annotations_remove_annotation (EvDocumentAnnotations *document_anno
 	ev_document_set_modified (EV_DOCUMENT (document_annotations), TRUE);
 }
 
-/* Poppler rounds the rectangles of a selection outwards to whole pixels of the
- * scale they are asked at, so ask for hundredths of a point. */
-#define SELECTION_SCALE 100.
-
-/* Height of a highlight in font sizes: of a line on its own, and the most it
- * grows to in order to meet the highlight of the next line. */
-#define HIGHLIGHT_HEIGHT 1.25
-#define HIGHLIGHT_REACH  1.4
-
-/* A horizontal text line of a page, in the top-down coordinates of poppler's
- * text API. */
-typedef struct {
-	PopplerRectangle selection; /* what poppler selects for the whole line */
-	gdouble          top;       /* the vertical extent of its glyphs */
-	gdouble          bottom;
-	gdouble          font_size; /* of its largest glyphs */
-} TextLine;
-
-static GList *
-get_selection_rectangles (PopplerPage      *page,
-			  PopplerRectangle *selection)
-{
-	GList *region;
-	GList *l;
-
-	/* Not poppler_page_get_selected_region(): that one merges the rectangles
-	 * into a region, which cuts overlapping lines into bands that no longer
-	 * tell where each line is. */
-	region = poppler_page_get_selection_region (page, SELECTION_SCALE,
-						    POPPLER_SELECTION_GLYPH, selection);
-	for (l = region; l; l = l->next) {
-		PopplerRectangle *rect = l->data;
-
-		rect->x1 /= SELECTION_SCALE;
-		rect->y1 /= SELECTION_SCALE;
-		rect->x2 /= SELECTION_SCALE;
-		rect->y2 /= SELECTION_SCALE;
-	}
-
-	return region;
-}
-
-/* The horizontal text lines of @page.
- *
- * Selecting the whole page yields one rectangle per line. The glyph layout
- * cannot tell the lines apart, as it joins the cells of a table row, but it
- * does tell how tall a line really is: poppler selects more than the glyphs
- * across the direction the text runs in, and exactly the glyphs along it. */
-static GArray *
-get_text_lines (PopplerPage *page)
-{
-	const gdouble     tolerance = 2 / SELECTION_SCALE;
-	PopplerRectangle  whole_page = { 0, };
-	PopplerRectangle *glyphs = NULL;
-	guint             n_glyphs = 0;
-	gdouble          *font_sizes;
-	GArray           *lines;
-	GList            *attributes;
-	GList            *region;
-	GList            *l;
-	guint             i;
-
-	lines = g_array_new (FALSE, FALSE, sizeof (TextLine));
-	if (!poppler_page_get_text_layout (page, &glyphs, &n_glyphs))
-		return lines;
-
-	/* The text attributes are indexed like the glyph layout. */
-	font_sizes = g_new0 (gdouble, n_glyphs);
-	attributes = poppler_page_get_text_attributes (page);
-	for (l = attributes; l; l = l->next) {
-		PopplerTextAttributes *attrs = l->data;
-		gint                   j;
-
-		for (j = MAX (attrs->start_index, 0); j <= attrs->end_index && j < (gint)n_glyphs; j++)
-			font_sizes[j] = attrs->font_size;
-	}
-	poppler_page_free_text_attributes (attributes);
-
-	poppler_page_get_size (page, &whole_page.x2, &whole_page.y2);
-	region = get_selection_rectangles (page, &whole_page);
-
-	for (l = region; l; l = l->next) {
-		TextLine line;
-		gdouble  left = G_MAXDOUBLE;
-		gdouble  right = -G_MAXDOUBLE;
-
-		line.selection = *(PopplerRectangle *)l->data;
-		line.top = G_MAXDOUBLE;
-		line.bottom = -G_MAXDOUBLE;
-		line.font_size = 0;
-
-		for (i = 0; i < n_glyphs; i++) {
-			gdouble x1 = MIN (glyphs[i].x1, glyphs[i].x2);
-			gdouble y1 = MIN (glyphs[i].y1, glyphs[i].y2);
-			gdouble x2 = MAX (glyphs[i].x1, glyphs[i].x2);
-			gdouble y2 = MAX (glyphs[i].y1, glyphs[i].y2);
-
-			/* An empty rectangle marks the end of a line. */
-			if (x1 == x2 && y1 == y2)
-				continue;
-
-			if (x1 < line.selection.x1 - tolerance || x2 > line.selection.x2 + tolerance ||
-			    y1 < line.selection.y1 - tolerance || y2 > line.selection.y2 + tolerance)
-				continue;
-
-			left = MIN (left, x1);
-			right = MAX (right, x2);
-			line.top = MIN (line.top, y1);
-			line.bottom = MAX (line.bottom, y2);
-			line.font_size = MAX (line.font_size, font_sizes[i]);
-		}
-
-		if (left - line.selection.x1 <= tolerance && line.selection.x2 - right <= tolerance &&
-		    line.top - line.selection.y1 > tolerance && line.selection.y2 - line.bottom > tolerance)
-			g_array_append_val (lines, line);
-	}
-
-	poppler_page_selection_region_free (region);
-	g_free (font_sizes);
-	g_free (glyphs);
-
-	return lines;
-}
-
-/* Give @rect, which poppler made for selecting part of a text line, the
- * vertical extent a highlight of that text should have.
- *
- * Poppler selects the box of the line plus an eighth of its height above and
- * below, and that box is as tall as the font declares its glyphs to be. Some
- * fonts declare a good deal more than the leading they are set with, and a
- * highlight that tall covers close to half of the lines next to it.
- *
- * So size the highlight by the font size instead: HIGHLIGHT_HEIGHT font sizes
- * around the middle of the box, or the box where that is taller. And end it
- * halfway to the line above and to the line below when those are near enough,
- * so that highlights of consecutive lines join and never cover each other.
- *
- * @rect is left alone when it is not part of a line of @lines, as happens for
- * text that does not run horizontally. */
-static void
-fit_highlight_to_line (GArray           *lines,
-		       PopplerRectangle *rect)
-{
-	const gdouble tolerance = 2 / SELECTION_SCALE;
-	TextLine     *line = NULL;
-	gdouble       line_height;
-	gdouble       font_size;
-	gdouble       room;
-	gdouble       reach;
-	gdouble       above = G_MAXDOUBLE;
-	gdouble       below = G_MAXDOUBLE;
-	guint         i;
-
-	for (i = 0; i < lines->len && !line; i++) {
-		TextLine *l = &g_array_index (lines, TextLine, i);
-
-		if (ABS (rect->y1 - l->selection.y1) <= tolerance &&
-		    ABS (rect->y2 - l->selection.y2) <= tolerance &&
-		    rect->x1 >= l->selection.x1 - tolerance &&
-		    rect->x2 <= l->selection.x2 + tolerance)
-			line = l;
-	}
-	if (!line)
-		return;
-
-	line_height = line->bottom - line->top;
-
-	/* A font size that is out of proportion to the box is not to be trusted.
-	 * Taking the box for it gives what poppler selects. */
-	font_size = line->font_size;
-	if (font_size < line_height / 2 || font_size > line_height * 2)
-		font_size = line_height;
-
-	/* How far the highlight goes beyond the box, on its own and at most. */
-	room = MAX (0, (HIGHLIGHT_HEIGHT * font_size - line_height) / 2);
-	reach = MAX (0, (HIGHLIGHT_REACH * font_size - line_height) / 2);
-
-	/* Distance to the nearest line on either side, negative when the boxes
-	 * overlap. A box that overlaps by half its height or more is not another
-	 * line but something set within this one, such as a superscript. */
-	for (i = 0; i < lines->len; i++) {
-		TextLine *other = &g_array_index (lines, TextLine, i);
-		gdouble   limit;
-		gdouble   gap;
-
-		if (other == line ||
-		    other->selection.x2 <= line->selection.x1 ||
-		    other->selection.x1 >= line->selection.x2)
-			continue;
-
-		limit = MIN (line_height, other->bottom - other->top);
-		if (other->top < line->top) {
-			gap = line->top - other->bottom;
-			if (gap > -limit / 2)
-				above = MIN (above, gap);
-		} else {
-			gap = other->top - line->bottom;
-			if (gap > -limit / 2)
-				below = MIN (below, gap);
-		}
-	}
-
-	rect->y1 = line->top - (above / 2 <= reach ? above / 2 : room);
-	rect->y2 = line->bottom + (below / 2 <= reach ? below / 2 : room);
-}
-
 /* FIXME: this could be moved to poppler */
 static GArray *
 get_quads_for_area (PopplerPage      *page,
@@ -3320,7 +3351,6 @@ get_quads_for_area (PopplerPage      *page,
 {
 	GList  *region;
 	GList  *l;
-	GArray *lines;
 	guint   n_rects;
 	guint   i;
 	GArray *quads;
@@ -3336,11 +3366,10 @@ get_quads_for_area (PopplerPage      *page,
 
 	poppler_page_get_size (page, NULL, &height);
 
-	region = get_selection_rectangles (page, (PopplerRectangle *)area);
+	region = get_highlight_rectangles (page, POPPLER_SELECTION_GLYPH,
+					   (PopplerRectangle *)area);
 	n_rects = g_list_length (region);
 	g_debug ("Number rects: %d", n_rects);
-
-	lines = get_text_lines (page);
 
 	quads = g_array_sized_new (TRUE, TRUE,
 				   sizeof (PopplerQuadrilateral),
@@ -3350,8 +3379,6 @@ get_quads_for_area (PopplerPage      *page,
 	for (l = region, i = 0; l; l = l->next, i++) {
 		PopplerRectangle *r = l->data;
 		PopplerQuadrilateral *quad = &g_array_index (quads, PopplerQuadrilateral, i);
-
-		fit_highlight_to_line (lines, r);
 
 		quad->p1.x = r->x1;
 		quad->p1.y = height - r->y1;
@@ -3379,7 +3406,6 @@ get_quads_for_area (PopplerPage      *page,
 		if (max_y > bbox->y2)
 			bbox->y2 = max_y;
 	}
-	g_array_unref (lines);
 	poppler_page_selection_region_free (region);
 
 	if (n_rects == 0 && bbox) {
